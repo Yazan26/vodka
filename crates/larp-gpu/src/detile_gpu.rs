@@ -46,6 +46,9 @@ static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 /// A scratch buffer is reused only after every command holding it finishes.
 const SCRATCH_BYTES: u64 = 8 * 1024 * 1024;
+/// On 10+ GiB cards with headroom, size each arena to 16 MiB (fits a 4K BC7
+/// mip 0) across 4 arenas (64 MiB cap) so fast-streaming bursts stay on GPU.
+const SCRATCH_BYTES_LARGE: u64 = 16 * 1024 * 1024;
 struct Scratch<T> {
     buffer: T,
     used: AtomicU64,
@@ -56,6 +59,27 @@ struct Scratch<T> {
 // Keep a small reusable pool. Overflow is detiled on the requesting CPU
 // worker, which already has the complete source data.
 const SCRATCH_ARENAS: usize = 2;
+const SCRATCH_ARENAS_LARGE: usize = 4;
+
+fn select_scratch_config(figures: Option<crate::cardmem::Figures>) -> (u64, usize) {
+    match figures {
+        Some(f) if f.budget >= 10 << 30 && f.target().saturating_sub(f.used) >= 2 << 30 => {
+            (SCRATCH_BYTES_LARGE, SCRATCH_ARENAS_LARGE)
+        }
+        _ => (SCRATCH_BYTES, SCRATCH_ARENAS),
+    }
+}
+
+fn scratch_config() -> (u64, usize) {
+    static CONFIG: OnceLock<(u64, usize)> = OnceLock::new();
+    if let Some(&cfg) = CONFIG.get() {
+        return cfg;
+    }
+    // Query budget before locking or entering OnceLock::get_or_init to avoid
+    // any re-entrancy through `cardmem::figures()`.
+    let figures = crate::cardmem::figures();
+    *CONFIG.get_or_init(|| select_scratch_config(figures))
+}
 
 struct ScratchPool<T> {
     arenas: Vec<Arc<Scratch<T>>>,
@@ -77,16 +101,28 @@ fn output_buffer(
     bytes: u64,
     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, u64, Arc<Scratch<ID3D12Resource>>)> {
-    output_buffer_in(&SCRATCH, bytes, make)
+    let (scratch_bytes, max_arenas) = scratch_config();
+    output_buffer_in_with(&SCRATCH, bytes, scratch_bytes, max_arenas, make)
 }
 
+#[cfg(test)]
 fn output_buffer_in<T: Clone>(
     scratch: &Mutex<ScratchPool<T>>,
     bytes: u64,
     make: impl FnOnce(u64) -> Option<T>,
 ) -> Option<(T, u64, Arc<Scratch<T>>)> {
+    output_buffer_in_with(scratch, bytes, SCRATCH_BYTES, SCRATCH_ARENAS, make)
+}
+
+fn output_buffer_in_with<T: Clone>(
+    scratch: &Mutex<ScratchPool<T>>,
+    bytes: u64,
+    scratch_bytes: u64,
+    max_arenas: usize,
+    make: impl FnOnce(u64) -> Option<T>,
+) -> Option<(T, u64, Arc<Scratch<T>>)> {
     let len = bytes.checked_next_multiple_of(512)?;
-    if len == 0 || len > SCRATCH_BYTES {
+    if len == 0 || len > scratch_bytes {
         return None;
     }
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -98,17 +134,17 @@ fn output_buffer_in<T: Clone>(
         } else {
             arena.used.load(Ordering::Relaxed)
         };
-        if at + len <= SCRATCH_BYTES {
+        if at + len <= scratch_bytes {
             arena.used.store(at + len, Ordering::Relaxed);
             return Some((arena.buffer.clone(), at, arena.clone()));
         }
     }
-    if pool.creating || pool.arenas.len() >= SCRATCH_ARENAS {
+    if pool.creating || pool.arenas.len() >= max_arenas {
         return None;
     }
     pool.creating = true;
     drop(pool);
-    let buffer = make(SCRATCH_BYTES);
+    let buffer = make(scratch_bytes);
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
     pool.creating = false;
     let arena = Arc::new(Scratch {
@@ -245,20 +281,42 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
     Some(params)
 }
 
-/// Records one dispatch and leaves its output ready for CopyTextureRegion.
-/// prepare() established the pipeline and valid resource sizes first.
+/// Records compute dispatches for a batch of prepared mips with a single root
+/// signature and pipeline state bind.
 ///
 /// # Safety
 ///
-/// The caller must provide an open graphics command list and keep `prepared`'s
-/// resources alive until the GPU finishes executing the submission.
-// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
-pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+/// The caller must provide an open graphics/compute command list, transition
+/// every unique `prepared.output` arena to `UNORDERED_ACCESS` beforehand (and
+/// to `COPY_SOURCE` afterwards), ensure every item writes to a disjoint byte
+/// range (guaranteed by `ScratchPool`'s bump allocator while live), and keep
+/// all referenced resources alive until GPU execution finishes.
+pub(crate) unsafe fn record_dispatches(list: &ID3D12GraphicsCommandList, items: &[&Prepared]) {
+    if items.is_empty() {
+        return;
+    }
     let Some(pass) = pass() else { return };
-    // SAFETY: the caller owns an open list and live resources.
-    unsafe { record_with(pass, list, prepared) };
+    // SAFETY: the list is open, output arenas are in UAV state, and all
+    // prepared resources stay alive through submission.
+    unsafe {
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pipeline);
+        for prepared in items {
+            list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(
+                1,
+                prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
+            );
+            list.SetComputeRootUnorderedAccessView(
+                2,
+                prepared.output.GetGPUVirtualAddress() + prepared.output_at,
+            );
+            list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+        }
+    }
 }
 
+#[cfg(test)]
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
 unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
     // SAFETY: the list is open, the resources live through the submission, and
@@ -344,6 +402,39 @@ mod tests {
             None
         }).is_none());
         assert!(output_buffer_in(&pool, 512, Some).is_some());
+    }
+
+    #[test]
+    fn scratch_config_scales_for_high_vram_cards_and_fits_4k_bc7() {
+        let small = crate::cardmem::Figures {
+            budget: 8 << 30,
+            system: 8 << 30,
+            used: 4 << 30,
+        };
+        assert_eq!(select_scratch_config(Some(small)), (SCRATCH_BYTES, SCRATCH_ARENAS));
+        assert_eq!(select_scratch_config(None), (SCRATCH_BYTES, SCRATCH_ARENAS));
+
+        let large_tight = crate::cardmem::Figures {
+            budget: 16 << 30,
+            system: 16 << 30,
+            used: 15 << 30,
+        };
+        assert_eq!(select_scratch_config(Some(large_tight)), (SCRATCH_BYTES, SCRATCH_ARENAS));
+
+        let large = crate::cardmem::Figures {
+            budget: 16 << 30,
+            system: 16 << 30,
+            used: 4 << 30,
+        };
+        let (bytes, arenas) = select_scratch_config(Some(large));
+        assert_eq!((bytes, arenas), (SCRATCH_BYTES_LARGE, SCRATCH_ARENAS_LARGE));
+
+        // A 4096x4096 BC7 mip 0 is 16 MiB and fits inside the scaled arena.
+        let pool = Mutex::new(ScratchPool::<u64>::new());
+        let four_k_bc7 = 16 * 1024 * 1024;
+        let reserved = output_buffer_in_with(&pool, four_k_bc7, bytes, arenas, Some).unwrap();
+        assert_eq!(reserved.0, SCRATCH_BYTES_LARGE);
+        assert_eq!(reserved.1, 0);
     }
 
     fn layout(
