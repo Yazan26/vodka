@@ -39,6 +39,9 @@ pub enum Target {
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
+    /// DLSS Super Resolution render preset (`larp_gpu::dlss`): NGX enum 1..=15
+    /// (10 = J, 11 = K default, 12 = L, 13 = M).
+    DlssPreset,
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -90,6 +93,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
+            Target::DlssPreset => Some("k"),
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
             Target::Sharpener => Some("rcas"),
@@ -113,6 +117,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
+            | Target::DlssPreset
             | Target::Reflex
             | Target::FrameWarp
             | Target::Upscaler
@@ -447,6 +452,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "dlss_preset",
+        page: Page::Picture,
+        label: "DLSS preset",
+        about: "DLSS Super Resolution model preset: K (Gen-1 Transformer default) or L/M (Gen-2 Transformer on DLSS 310.5+, sharper hair and foliage).",
+        target: Target::DlssPreset,
+        choices: &[c("j", 10.0), c("k", 11.0), c("l", 12.0), c("m", 13.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_PRESET"),
     },
     Setting {
         key: "upscaler_sharpening",

@@ -75,6 +75,8 @@ const DEFAULT: u32 = u32::MAX;
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+/// Asked DLSS render preset (`0` = default K; `1..=15` = A..O).
+static ASKED_PRESET: AtomicU32 = AtomicU32::new(0);
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -208,6 +210,34 @@ pub fn missing(upscaler: u32, why: &str) {
 /// reset.
 pub fn ask_scale(scale: f64) {
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+}
+
+/// Asks for a DLSS Super Resolution render preset (`1..=15` for A..O;
+/// `None` for the default K). `LARP_DLSS_PRESET` still wins when set.
+pub fn ask_preset(preset: Option<u32>) {
+    let value = preset.filter(|&p| (1..=15).contains(&p)).unwrap_or(0);
+    ASKED_PRESET.store(value, Relaxed);
+}
+
+/// Parses a DLSS render preset letter (`A`..`O`, case-insensitive) or
+/// NGX enum value (`1`..`15`).
+pub fn parse_preset(value: &str) -> Option<u32> {
+    let v = value.trim();
+    if let Ok(n) = v.parse::<u32>() {
+        return (1..=15).contains(&n).then_some(n);
+    }
+    match v.to_ascii_uppercase().as_bytes() {
+        [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
+        _ => None,
+    }
+}
+
+/// For the settings menu: the active DLSS render preset letter.
+pub fn preset_status() -> String {
+    if NGX.get().is_none() {
+        return String::new();
+    }
+    format!("Active DLSS preset: {}.", preset_name(preset()))
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -584,7 +614,6 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
     negate_jitter: bool,
     rr_available: bool,
 }
@@ -726,20 +755,19 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
+fn env_preset() -> Option<u32> {
+    static ENV: OnceLock<Option<u32>> = OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("LARP_DLSS_PRESET").ok().and_then(|v| parse_preset(&v)))
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`, else `dlss_preset` in `settings.ini`), else K.
 fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_K,
-                },
-            }
-        }
-        Err(_) => PRESET_K,
+    if let Some(p) = env_preset() {
+        return p;
+    }
+    match ASKED_PRESET.load(Relaxed) {
+        p @ 1..=15 => p,
+        _ => PRESET_K,
     }
 }
 
@@ -889,7 +917,6 @@ pub fn prepare() -> Result<String, String> {
         evaluate,
         release,
         layout,
-        preset,
         negate_jitter,
         rr_available,
     });
@@ -926,6 +953,8 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+    /// Render preset hint passed when creating the feature.
+    preset: u32,
     /// None for Super Resolution, or whether RR packs roughness with normals.
     packed: Option<bool>,
     last_evaluated: AtomicU64,
@@ -1274,7 +1303,7 @@ fn make_feature(
     list: *mut c_void,
     request: FeatureRequest,
 ) -> Option<Feature> {
-    let FeatureRequest { render, output, quality, auto_exposure, packed } = request;
+    let FeatureRequest { render, output, quality, auto_exposure, preset: preset_val, packed } = request;
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -1310,7 +1339,7 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    let (feature_id, hints, preset_val) = if let Some(is_packed) = packed {
+    let (feature_id, hints) = if let Some(is_packed) = packed {
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_i32(c"DLSS.Roughness.Mode", i32::from(is_packed));
         map.set_i32(c"DLSS.Use.HW.Depth", 1);
@@ -1324,7 +1353,6 @@ fn make_feature(
                 c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
                 c"RayReconstruction.Hint.Render.Preset.UltraQuality",
             ],
-            crate::rr::preset(),
         )
     } else {
         (
@@ -1337,7 +1365,6 @@ fn make_feature(
                 c"DLSS.Hint.Render.Preset.UltraPerformance",
                 c"DLSS.Hint.Render.Preset.UltraQuality",
             ],
-            ngx.preset,
         )
     };
     for hint in hints {
@@ -1387,17 +1414,19 @@ fn make_feature(
         output,
         quality,
         auto_exposure,
+        preset: preset_val,
         packed,
         last_evaluated: AtomicU64::new(0),
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FeatureRequest {
     render: [u32; 2],
     output: [u32; 2],
     quality: i32,
     auto_exposure: bool,
+    preset: u32,
     packed: Option<bool>,
 }
 
@@ -1424,6 +1453,7 @@ fn feature_request(
         output,
         quality,
         auto_exposure,
+        preset: preset(),
         packed: None,
     }
 }
@@ -1450,6 +1480,7 @@ fn ensure_feature(
             && render[0] <= f.render[0]
             && render[1] <= f.render[1]
             && (f.auto_exposure || !request.auto_exposure)
+            && f.preset == request.preset
             && f.packed == request.packed
     }) {
         return (slot.feature.clone(), false);
@@ -1790,7 +1821,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         });
 
         if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
-            let request = FeatureRequest { packed: Some(guides.packed), ..request };
+            let sr_request = request;
+            let request = FeatureRequest { packed: Some(guides.packed), preset: crate::rr::preset(), ..sr_request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
@@ -1823,7 +1855,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     if !keep_sr_with_rr() {
                         release_idle(&ctx.feature);
                     } else if made && dispatch == 1 && prewarm_sr() {
-                        let sr = FeatureRequest { packed: None, ..request };
+                        let sr = FeatureRequest { packed: None, ..sr_request };
                         let (standby, created) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, sr);
                         if created {
                             state.after_foreign(list);
@@ -2102,5 +2134,25 @@ mod tests {
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
         }
+    }
+
+    #[test]
+    fn dlss_preset_parsing_and_feature_request_tracking() {
+        assert_eq!(super::parse_preset("k"), Some(11));
+        assert_eq!(super::parse_preset("K"), Some(11));
+        assert_eq!(super::parse_preset("l"), Some(12));
+        assert_eq!(super::parse_preset("m"), Some(13));
+        assert_eq!(super::parse_preset("13"), Some(13));
+        assert_eq!(super::parse_preset("0"), None);
+        assert_eq!(super::parse_preset("16"), None);
+        assert_eq!(super::parse_preset("z"), None);
+
+        super::ask_preset(Some(13));
+        let req_m = feature_request(Console::SeriesX, None, [2560, 1440], [2560, 1440], [2560, 1440], true);
+        assert_eq!(req_m.preset, 13);
+        super::ask_preset(None);
+        let req_default = feature_request(Console::SeriesX, None, [2560, 1440], [2560, 1440], [2560, 1440], true);
+        assert_eq!(req_default.preset, super::PRESET_K);
+        assert_ne!(req_m, req_default);
     }
 }
