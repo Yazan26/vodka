@@ -34,6 +34,41 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 /// The environment variable name.
 pub(crate) const SWITCH: &str = "LARP_MIP_BIAS";
+/// Optional minimum anisotropy floor (`4`, `8`, `16`) applied to dynamic
+/// anisotropic samplers (`CreateSampler` / `CreateSamplerX`), off (`0`) by default.
+static MIN_ANISOTROPY: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the minimum anisotropy floor for dynamic anisotropic samplers
+/// (`0` = title's own; `4`, `8`, or `16` = floor). Static samplers in root
+/// signatures are untouched (0% pipeline cache invalidation).
+pub fn ask_anisotropy(level: u32) {
+    let clamped = if level == 0 { 0 } else { level.clamp(1, 16) };
+    let prev = MIN_ANISOTROPY.swap(clamped, Relaxed);
+    if prev != clamped && clamped > 0 {
+        tracing::info!(anisotropy = clamped, "samplers: minimum anisotropic filtering floor set");
+    }
+}
+
+fn min_anisotropy() -> u32 {
+    MIN_ANISOTROPY.load(Relaxed)
+}
+
+fn apply_anisotropy(mut desc: D3D12_SAMPLER_DESC, min_aniso: u32) -> D3D12_SAMPLER_DESC {
+    if min_aniso == 0 {
+        return desc;
+    }
+    let filter = desc.Filter.0;
+    let reduction = (filter >> 7) & 3;
+    let is_aniso = filter & 0x40 != 0;
+    if is_aniso
+        && reduction == 0
+        && desc.ComparisonFunc == D3D12_COMPARISON_FUNC_NEVER
+        && desc.MinLOD < desc.MaxLOD
+    {
+        desc.MaxAnisotropy = desc.MaxAnisotropy.max(min_aniso.clamp(1, 16));
+    }
+    desc
+}
 
 /// Samplers seen after which the summary is logged (or [`SUMMARY_AFTER`]).
 const SUMMARY_SAMPLERS: u64 = 256;
@@ -218,9 +253,10 @@ pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     adjust(console_desc(words))
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+/// The sampler the title made, with any anisotropy floor and mip-bias offset
+/// applied. Off (the default): `desc` as it came.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let desc = apply_anisotropy(desc, min_anisotropy());
     let mode = mode();
     if mode == Mode::Off {
         return desc;
@@ -350,6 +386,25 @@ mod tests {
             assert_eq!(format!("{:?}", adjust(d)), format!("{d:?}"));
         }
         assert_eq!(stats().lock().unwrap_or_else(|e| e.into_inner()).total, 0);
+    }
+
+    #[test]
+    fn anisotropy_floor_upgrades_only_plain_mipmapped_anisotropic_samplers() {
+        let aniso4 = desc(|w| (w[1], w[2], w[3], w[13]) = (3, 3, 2, 4));
+        assert_eq!(apply_anisotropy(aniso4, 0).MaxAnisotropy, 4);
+        assert_eq!(apply_anisotropy(aniso4, 16).MaxAnisotropy, 16);
+        assert_eq!(apply_anisotropy(desc(|w| (w[1], w[2], w[3], w[13]) = (3, 3, 2, 16)), 8).MaxAnisotropy, 16);
+
+        // Plain linear, point, comparison, min/max reduction, and flat-LOD samplers stay untouched.
+        for untouched in [
+            desc(|w| (w[1], w[2], w[3], w[13]) = (1, 1, 2, 1)),
+            desc(|w| (w[1], w[2], w[3], w[13]) = (0, 0, 2, 1)),
+            desc(|w| (w[1], w[2], w[3], w[13], w[16]) = (3, 3, 2, 4, 2)),
+            desc(|w| (w[1], w[2], w[3], w[5], w[13]) = (3, 3, 2, 1, 4)),
+            desc(|w| (w[1], w[2], w[3], w[9], w[10], w[13]) = (3, 3, 2, 3.0f32.to_bits(), 3.0f32.to_bits(), 4)),
+        ] {
+            assert_eq!(apply_anisotropy(untouched, 16).MaxAnisotropy, untouched.MaxAnisotropy);
+        }
     }
 
     #[test]
