@@ -7897,7 +7897,46 @@ impl Host {
                             move_to(seen, idx, want, barriers);
                         }
                     }
+                    // Batch all GPU-detiled mips in this wave: transition unique
+                    // scratch arenas COMMON -> UAV alongside the texture barriers,
+                    // dispatch all detiles with a single RS/PSO bind, then barrier
+                    // UAV -> COPY_SOURCE once before running CopyTextureRegion.
+                    let mut gpu_prepared: Vec<&crate::detile_gpu::Prepared> = Vec::new();
+                    let mut gpu_scratches: Vec<&ID3D12Resource> = Vec::new();
+                    for rop in wave_ops.iter() {
+                        if let ResolvedOp::GpuUpload { op_idx, .. } = rop
+                            && let Op::GpuUpload { prepared, .. } = &ops[*op_idx]
+                        {
+                            gpu_prepared.push(prepared);
+                            let raw = prepared.output.as_raw();
+                            if !gpu_scratches.iter().any(|r| r.as_raw() == raw) {
+                                gpu_scratches.push(&prepared.output);
+                            }
+                        }
+                    }
+                    for &scratch in &gpu_scratches {
+                        barriers.push(transition(
+                            scratch,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        ));
+                    }
                     if !barriers.is_empty() {
+                        list.ResourceBarrier(barriers);
+                        barriers.clear();
+                    }
+                    if !gpu_prepared.is_empty() {
+                        // SAFETY: the list is open, every unique scratch arena was
+                        // transitioned to UAV above, bump-allocated ranges are
+                        // disjoint, and buffers/gpu_holds keep resources alive.
+                        crate::detile_gpu::record_dispatches(&list, &gpu_prepared);
+                        for &scratch in &gpu_scratches {
+                            barriers.push(transition(
+                                scratch,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            ));
+                        }
                         list.ResourceBarrier(barriers);
                         barriers.clear();
                     }
@@ -7922,9 +7961,6 @@ impl Host {
                             }
                             ResolvedOp::GpuUpload { op_idx, into } => {
                                 if let Op::GpuUpload { prepared, subresource, .. } = &ops[op_idx] {
-                                    // SAFETY: the list is open and buffers/gpu_holds retain
-                                    // prepared resources through submission.
-                                    crate::detile_gpu::record(&list, prepared);
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[into].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -7936,13 +7972,6 @@ impl Host {
                                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
                                     };
                                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    // The arena can hold another mip in this list or a
-                                    // later submission; each segment starts in common.
-                                    list.ResourceBarrier(&[transition(
-                                        &prepared.output,
-                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        D3D12_RESOURCE_STATE_COMMON,
-                                    )]);
                                 }
                             }
                             ResolvedOp::Copy { op_idx, from: f, into: i } => {
@@ -7963,6 +7992,19 @@ impl Host {
                                 }
                             }
                         }
+                    }
+                    if !gpu_scratches.is_empty() {
+                        // Return each arena to COMMON once at the end of the wave
+                        // so subsequent waves or submissions start from COMMON.
+                        for &scratch in &gpu_scratches {
+                            barriers.push(transition(
+                                scratch,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            ));
+                        }
+                        list.ResourceBarrier(barriers);
+                        barriers.clear();
                     }
                 };
                 for rop in resolved {
