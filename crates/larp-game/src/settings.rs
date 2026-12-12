@@ -55,6 +55,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// Minimum anisotropic filtering floor for dynamic anisotropic samplers
+    /// (`larp_gpu::mip_bias::ask_anisotropy`): 0 (title's own), 4, 8, or 16.
+    AnisotropicFiltering,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
@@ -95,6 +98,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::AnisotropicFiltering => Some("title's own"),
             Target::FirstPerson => Some("off"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
@@ -118,6 +122,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::AnisotropicFiltering
             | Target::FirstPerson
             | Target::ScreenEffect(_)
             | Target::DisplayMode
@@ -534,6 +539,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "anisotropic_filtering",
+        page: Page::Picture,
+        label: "Anisotropic filtering",
+        about: "Minimum anisotropy for dynamic anisotropic samplers (sharpens distant roads and angled surfaces with no shader recompile).",
+        target: Target::AnisotropicFiltering,
+        choices: &[c("4x", 4.0), c("8x", 8.0), c("16x", 16.0)],
+        when: When::Start("samplers are created once by the title as textures load"),
+        env: Some("LARP_ANISOTROPY"),
     },
     Setting {
         key: "depth_of_field",
