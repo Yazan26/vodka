@@ -324,6 +324,35 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
+/// Backwards-compatible aliases for `settings.ini` keys renamed in upstream
+/// `larpcity/larp` / CNF-Larp builds that share `%LOCALAPPDATA%\larp\data\`.
+fn key_alias(key: &str) -> Option<&'static str> {
+    match key {
+        "decoration_texture_shift" => Some("decoration_resolution_shift"),
+        "object_detail_distance" => Some("lod_scale"),
+        "texture_distance_all" => Some("tex_lod_scale_global"),
+        "texture_distance_high_mat" => Some("tex_lod_scale_mat_high"),
+        "texture_distance_medium_mat" => Some("tex_lod_scale_mat_med"),
+        "texture_distance_low_mat" => Some("tex_lod_scale_mat_low"),
+        "texture_distance_buildings" => Some("tex_lod_scale_buildings"),
+        "texture_distance_objects" => Some("tex_lod_scale_objects"),
+        "texture_distance_hd_models" => Some("tex_lod_scale_hd"),
+        "texture_distance_lone_hd" => Some("tex_lod_scale_orphan_hd"),
+        "texture_distance_distant" => Some("tex_lod_scale_lod"),
+        "texture_distance_far_1" => Some("tex_lod_scale_slod1"),
+        "texture_distance_far_2" => Some("tex_lod_scale_slod2"),
+        "texture_distance_far_3" => Some("tex_lod_scale_slod3"),
+        "texture_distance_far_4" => Some("tex_lod_scale_slod4"),
+        "texture_upgrades_a_frame" => Some("max_tex_upgrades_per_frame"),
+        "people_texture_limit" => Some("ped_max_texture_quality"),
+        "people_props_texture_limit" => Some("ped_prop_max_texture_quality"),
+        "vehicle_texture_limit" => Some("vehicle_max_texture_quality"),
+        "weapon_texture_limit" => Some("weapon_max_texture_quality"),
+        "texture_level_bias" => Some("manual_mip_bias"),
+        _ => None,
+    }
+}
+
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
@@ -370,8 +399,13 @@ pub fn load(path: PathBuf) {
             path.display()
         );
     }
+    let mut canonical_seen = vec![false; opts.len()];
     for e in file.entries() {
-        let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+        let (canonical_key, is_alias) = match key_alias(e.key) {
+            Some(target) => (target, true),
+            None => (e.key, false),
+        };
+        let Some(idx) = opts.iter().position(|o| o.def.key == canonical_key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
                 path.display(),
@@ -380,6 +414,7 @@ pub fn load(path: PathBuf) {
             );
             continue;
         };
+        let o = &mut opts[idx];
         if o.def.at_launch() {
             // Not read from the file; `default` there asks for nothing.
             if !e.value.eq_ignore_ascii_case("default") {
@@ -393,8 +428,16 @@ pub fn load(path: PathBuf) {
             }
             continue;
         }
+        if is_alias && canonical_seen[idx] {
+            continue;
+        }
         match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
+            Some(pick) => {
+                o.wanted = pick;
+                if !is_alias {
+                    canonical_seen[idx] = true;
+                }
+            }
             None => tracing::warn!(
                 "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
                 path.display(),
@@ -1237,5 +1280,23 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn key_aliases_map_to_real_vodka_settings_and_canonical_wins() {
+        for (alias, canonical) in [
+            ("decoration_texture_shift", "decoration_resolution_shift"),
+            ("object_detail_distance", "lod_scale"),
+            ("texture_distance_all", "tex_lod_scale_global"),
+            ("texture_upgrades_a_frame", "max_tex_upgrades_per_frame"),
+            ("people_texture_limit", "ped_max_texture_quality"),
+            ("vehicle_texture_limit", "vehicle_max_texture_quality"),
+            ("weapon_texture_limit", "weapon_max_texture_quality"),
+            ("texture_level_bias", "manual_mip_bias"),
+        ] {
+            assert_eq!(key_alias(alias), Some(canonical));
+            assert!(SETTINGS.iter().any(|s| s.key == canonical), "{canonical} missing");
+        }
+        assert_eq!(key_alias("lod_scale"), None);
     }
 }
